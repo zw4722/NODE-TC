@@ -1,10 +1,10 @@
-from typing import overload, Literal
 from copy import deepcopy
 
+import logging
 import numpy as np
 import torch
 import torch.optim as optim
-from sklearn.metrics import adjusted_rand_score
+from sklearn.metrics import adjusted_rand_score, normalized_mutual_info_score
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 from matplotlib.figure import Figure
@@ -12,17 +12,14 @@ import matplotlib.pyplot as plt
 
 from .model import NODETC
 
+logger = logging.getLogger(__name__)
 
-def compute_entropy(
-    probabilities: torch.Tensor, normalize: bool = True
-) -> torch.Tensor:
-    """计算熵"""
+
+def compute_entropy(probabilities: torch.Tensor, normalize: bool = True) -> torch.Tensor:
     res = -torch.sum(probabilities * torch.log(probabilities + 1e-6), dim=1)
     if normalize:
         res = res / torch.log(
-            torch.tensor(
-                probabilities.shape[1], dtype=torch.float32, device=probabilities.device
-            )
+            torch.tensor(probabilities.shape[1], dtype=torch.float32, device=probabilities.device)
         )
     return res
 
@@ -32,19 +29,24 @@ class EMTrainer:
         self,
         model: NODETC,
         loader: DataLoader,
-        device: torch.device = torch.device(
-            "cuda" if torch.cuda.is_available() else "cpu"
-        ),
+        device: torch.device = torch.device("cuda" if torch.cuda.is_available() else "cpu"),
         lr: float = 1e-2,
         num_epochs: int = 50,
         update_nn_params_epochs_every_round: int = 1,
+        temp_start: float = 5.0,
+        temp_end: float = 1.0,
+        checkpoint: str = "min_loss",
     ):
         self.model = model
+        self.checkpoint = checkpoint
         self.loader = loader
         self.device = device
         self.lr = lr
         self.num_epochs = num_epochs
         self.update_nn_params_epochs_every_round = update_nn_params_epochs_every_round
+        self.temp_start = temp_start
+        self.temp_end = temp_end
+        self._current_temp = temp_start
 
         self.model.to(self.device)
         self.optimizer = optim.Adam(self.model.parameters(), lr=self.lr)
@@ -52,210 +54,227 @@ class EMTrainer:
         self._obs_start: np.ndarray | None = None
         self._obs_end: np.ndarray | None = None
 
-    @overload
-    def e_step(
-        self, loader: DataLoader, return_true_clusters: Literal[False]
-    ) -> torch.Tensor:
-        pass
+        # Temperature annealing: a high initial temperature smooths the membership weights and is lowered linearly
+        # to temp_end, which avoids an early collapse onto few clusters.
 
-    @overload
-    def e_step(
-        self, loader: DataLoader, return_true_clusters: Literal[True]
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        pass
+    def find_observation_range(self) -> None:
+        """
+        Records the global min/max of each observed dimension over the loader,
+        used by plot_vector_field to set the plotting range.
 
-    def e_step(
-        self, loader: DataLoader, return_true_clusters: bool = False
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """
+        all_obs = []
+        for batch in self.loader:
+            x = batch["x"]         # (B, T, D)
+            if "feature_mask" in batch:
+                time_mask = batch["feature_mask"].bool().any(dim=-1)
+            else:
+                time_mask = batch["mask"].bool()
+            valid = x[time_mask] # (N_valid, D)
+            all_obs.append(valid.cpu().numpy())
+
+        if not all_obs:
+            return
+
+        all_obs_np = np.concatenate(all_obs, axis=0)  # (N_total, D)
+        self._obs_start = all_obs_np.min(axis=0)
+        self._obs_end = all_obs_np.max(axis=0)
+
+    def e_step(self, loader: DataLoader) -> dict[str, torch.Tensor]:
         self.model.eval()
-        responsibilities, sid, true_clusters = [], [], []
+        all_respon, all_ids, all_y = [], [], []
+
         with torch.no_grad():
-            for batch in tqdm(loader, desc="E-Step:", leave=False):
-                batch = {k: v.to(self.device) for k, v in batch.items()}
+            for batch in tqdm(loader, desc="E-Step", leave=False):
+                batch = {
+                    k: (torch.nan_to_num(v) if v.is_floating_point() else v).to(self.device)
+                    for k, v in batch.items()
+                }
                 llk = self.model.get_log_likelihoods(batch)
-                # 联合对数概率 log(pi_k * p(X_i|k))
-                joint_log_prob = llk + self.model.log_prior  # type:ignore
-                # 边际对数概率 log(sum_k pi_k * p(X_i|k))
+
+                # Temperature scaling: at high temperature the responsibilities are more uniform, avoiding early collapse
+                joint_log_prob = (llk + self.model.log_prior) / self._current_temp
                 log_marginal_prob = torch.logsumexp(joint_log_prob, dim=1, keepdim=True)
-                # 后验对数概率 log(w_ik)
-                log_respon = joint_log_prob - log_marginal_prob
-                respon = torch.exp(log_respon)
+                respon = torch.exp(joint_log_prob - log_marginal_prob)
 
-                responsibilities.append(respon)
-                sid.append(batch["id"])
-                if return_true_clusters:
-                    true_clusters.append(batch["y"])
+                all_respon.append(respon)
+                all_ids.append(batch["id"])
+                if "y" in batch:
+                    all_y.append(batch["y"])
 
-        responsibilities = torch.cat(responsibilities, dim=0)
-        sid = torch.cat(sid, dim=0)
-        indice = torch.argsort(sid)
-        responsibilities = responsibilities[indice]
-        if return_true_clusters:
-            true_clusters = torch.cat(true_clusters, dim=0)
-            true_clusters = true_clusters[indice]
-            return responsibilities, true_clusters
+        responsibilities = torch.cat(all_respon, dim=0)
+        u_ids = torch.cat(all_ids, dim=0)
+        sort_idx = torch.argsort(u_ids)
 
-        return responsibilities
+        res = {"resp": responsibilities[sort_idx]}
+        if all_y:
+            res["y"] = torch.cat(all_y, dim=0)[sort_idx]
 
-    def update_nn_params(
-        self, loader: DataLoader, responsibilities: torch.Tensor
-    ) -> float:
+        return res
+
+    def update_nn_params(self, loader: DataLoader, responsibilities: torch.Tensor) -> float:
         self.model.train()
-        loss_epoch = 0.0
-        for batch in tqdm(loader, desc="M-Step(Update NN params):", leave=False):
-            batch = {k: v.to(self.device) for k, v in batch.items()}
+        total_loss = 0.0
+
+        for batch in tqdm(loader, desc="M-Step(NN)", leave=False):
+            batch = {
+                k: (torch.nan_to_num(v) if v.is_floating_point() else v).to(self.device)
+                for k, v in batch.items()
+            }
             llk = self.model.get_log_likelihoods(batch)
-            respon_k = responsibilities[batch["id"]]
-            # 计算损失函数
-            loss = self.model.compute_loss(respon_k.detach(), llk)
+
+            ids = batch["id"].long()   # 0..N-1, checked in NODETrajectoryCluster.fit
+            target_resp = responsibilities[ids]
+
+            # Detach the responsibilities so that no gradient flows back into the E step
+            loss = self.model.compute_loss(target_resp.detach(), llk)
+
             self.optimizer.zero_grad()
             loss.backward()
+            torch.nn.utils.clip_grad_norm_(self.model.parameters(), 5.0)
             self.optimizer.step()
-            loss_epoch += loss.item()
-        return loss_epoch / len(loader)
+            total_loss += loss.item()
 
-    def update_pi(self, responsibilities: torch.Tensor):
-        # M-Step: 更新模型参数
-        # 参数1：簇权重 (logits形式，通过softmax保证和为1)
-        pi_new = torch.mean(responsibilities, dim=0)
+        return total_loss / len(loader)
+
+    def update_pi_and_cov(self, loader: DataLoader, responsibilities: torch.Tensor) -> None:
+        """
+        M step: update the mixing proportions π and the observation variances σ² of each cluster.
+
+        log_prior and log_vars are buffers of the model and are set here in closed form (equation (11)); they are not
+        updated by gradients.
+        """
+        # Update π
+        pi_new = responsibilities.mean(dim=0).to(self.device)
         self.model.log_prior.data = torch.log(pi_new + 1e-6)
 
-    def update_cov(self, loader: DataLoader, responsibilities: torch.Tensor):
-        # 参数2：协方差 (对角阵，学习log(sigma^2))
-        residue_sum, weight_sum = (
-            torch.tensor(0.0, dtype=torch.float32, device=self.device),
-            torch.tensor(0.0, dtype=torch.float32, device=self.device),
-        )
+        # Update σ²: weighted residual variance
+        res_sum = torch.zeros_like(self.model.log_vars)  # (K, D)
+        w_sum = torch.zeros_like(self.model.log_vars)  # (K, D)
+
         with torch.no_grad():
-            for batch in tqdm(loader, desc="M-Step(Update cov):", leave=False):
-                batch = {k: v.to(self.device) for k, v in batch.items()}
-                residue_i = self.model.get_residue(batch)
-                respon_i = responsibilities[batch["id"]]
-                respon_i_weight = respon_i[..., None] * batch["mask"][:, None, :]
-                residue_sum = residue_sum + (
-                    residue_i.pow(2) * respon_i_weight[..., None]
-                ).sum(dim=(0, 2))
-                weight_sum = weight_sum + respon_i_weight.sum(dim=(0, 2))
+            for batch in tqdm(loader, desc="M-Step(Cov)", leave=False):
+                batch = {
+                    k: (torch.nan_to_num(v) if v.is_floating_point() else v).to(self.device)
+                    for k, v in batch.items()
+                }
 
-        var = residue_sum / weight_sum[:, None]
-        self.model.log_vars.data = torch.log(var.clamp(min=1e-6))
+                residue = self.model.get_residue(batch)  # (B, K, T, D)
+                if "feature_mask" in batch:
+                    feature_mask = batch["feature_mask"]   # (B, T, D)
+                else:
+                    feature_mask = batch["mask"][..., None].expand_as(batch["x"])
 
-    def find_observation_range(self):
-        obs_start_list, obs_end_list = [], []
-        with torch.no_grad():
-            for batch in tqdm(
-                self.loader, desc="Finding observation range:", leave=False
-            ):
-                batch = {k: v.to(self.device) for k, v in batch.items()}
-                obs = batch["x"]  # (B, T, D)
-                mask = batch["mask"]  # (B, T)
+                ids = batch["id"].long()
+                target_resp = responsibilities[ids].to(self.device)  # (B, K)
 
-                i, j = torch.nonzero(mask == 1.0, as_tuple=True)
-                obs_start_list.append(obs[i, j].min(dim=0).values)
-                obs_end_list.append(obs[i, j].max(dim=0).values)
+                # combined_w: (B, K, T) = resp per cluster × mask per time
+                combined_w = target_resp[:, :, None, None] * feature_mask[:, None, :, :]
 
-        self._obs_start = (
-            torch.stack(obs_start_list, dim=0).min(dim=0)[0].detach().cpu().numpy()
-        )
-        self._obs_end = (
-            torch.stack(obs_end_list, dim=0).max(dim=0)[0].detach().cpu().numpy()
-        )
+                # Weighted sum of squared residuals: (B,K,T,D) * (B,K,T,1) -> sum over (B, T) -> (K, D)
+                res_sum += (residue.pow(2) * combined_w).sum(dim=(0, 2))
+                w_sum += combined_w.sum(dim=(0, 2))
 
-    def train(self) -> list[dict[str, float | int]]:
+        new_var = res_sum / w_sum.clamp(min=1e-6)
+        new_var = torch.clamp(new_var, min=1e-6, max=1e3)
+        self.model.log_vars.data = torch.log(new_var)
+
+    def train(self) -> list[dict]:
+        # Observation range used by plot_vector_field
         self.find_observation_range()
 
-        best_ari = 0.0
-        best_model = None
-        best_epoch = -1
-
         history = []
-        responsibilities = self.e_step(self.loader, False)  # initial responsibilities
-        for epoch in tqdm(range(self.num_epochs), desc="Training: "):
-            self.update_pi(responsibilities)
-            self.update_cov(self.loader, responsibilities)
+        best_loss = float("inf")
+        best_state = None
 
+        e_output = self.e_step(self.loader)
+        resp = e_output["resp"]
+
+        for epoch in tqdm(range(self.num_epochs), desc="Training"):
+            # Linear annealing from temp_start to temp_end
+            progress = epoch / max(self.num_epochs - 1, 1)
+            self._current_temp = self.temp_start + (self.temp_end - self.temp_start) * progress
+
+            # Reset the clamp warning every epoch, so that model.py does not repeat it
+            self.model._clamp_warned = set()
+            self.update_pi_and_cov(self.loader, resp)
+
+            epoch_loss = 0.0
             for _ in range(self.update_nn_params_epochs_every_round):
-                loss = self.update_nn_params(self.loader, responsibilities)
-                tqdm.write(f"Epoch {epoch + 1} | Loss: {loss:.4f}")
+                epoch_loss = self.update_nn_params(self.loader, resp)
 
-            responsibilities, true_clusters = self.e_step(
-                self.loader, True
-            )  # update responsibilities
+            e_output = self.e_step(self.loader)
+            resp = e_output["resp"]
 
-            pred_clusters = torch.argmax(responsibilities, dim=1).cpu().detach().numpy()
-            true_clusters = true_clusters.cpu().detach().numpy()
-            ari = adjusted_rand_score(true_clusters, pred_clusters)
-            entropy = compute_entropy(responsibilities).mean().item()
-            tqdm.write(
-                f"Epoch {epoch + 1} | Adjusted Rand Index: {ari:.4f}, Entropy: {entropy:.4f}"
+            metrics = {"epoch": epoch + 1, "loss": epoch_loss}
+            metrics["entropy"] = compute_entropy(resp).mean().item()
+
+            if "y" in e_output:   # true labels (simulated data): recorded for monitoring only
+                true_y = e_output["y"].cpu().numpy()
+                pred_y = resp.argmax(dim=1).cpu().numpy()
+                metrics["ari"] = adjusted_rand_score(true_y, pred_y)
+                metrics["nmi"] = normalized_mutual_info_score(true_y, pred_y)
+
+            if self.checkpoint == "min_loss" and epoch_loss < best_loss:
+                best_loss = epoch_loss
+                best_state = deepcopy(self.model.state_dict())
+
+            metrics["temp"] = self._current_temp
+            log_str = (
+                f"Epoch {epoch+1:02d} | Loss: {metrics['loss']:.4f} "
+                f"| Entropy: {metrics['entropy']:.4f} "
+                f"| Temp: {self._current_temp:.3f}"
             )
-            history.append({"epoch": epoch + 1, "ari": ari, "entropy": entropy})
+            if "ari" in metrics:
+                log_str += f" | ARI: {metrics['ari']:.4f} | NMI: {metrics['nmi']:.4f}"
+            tqdm.write(log_str)
 
-            if best_ari <= ari:
-                best_model = deepcopy(self.model.state_dict())
-                best_ari = ari
-                best_epoch = epoch
+            history.append(metrics)
 
-        print(f"Best ARI: {best_ari:.4f} at epoch {best_epoch}")
-        if best_model is not None:
-            self.model.load_state_dict(best_model)
+        if best_state is not None:
+            self.model.load_state_dict(best_state)
+            logger.info("Restored the parameters of the epoch with the lowest training loss.")
 
-        print("\n训练完成!")
+        print("\nTraining completed.")
         return history
 
-    def plot_vector_field(
-        self,
-        start: np.ndarray | None = None,
-        end: np.ndarray | None = None,
-        n_steps: int = 20,
-    ) -> Figure:
-        start = start or self._obs_start
-        end = end or self._obs_end
+    def plot_vector_field(self) -> Figure:
+        """
+        Plots the ODE vector field of each cluster in the first two observed dimensions.
+        Uses _obs_start/_obs_end set by find_observation_range().
+        """
+        if self._obs_start is None or self._obs_end is None:
+            raise RuntimeError("Call find_observation_range() before plot_vector_field().")
 
-        assert start is not None and end is not None, "observation range not found"
-        assert start.shape == end.shape == (2,), "start and end must be 2D vectors"
+        obs_dim = self.model.obs_dim
+        x_min, x_max = float(self._obs_start[0]), float(self._obs_end[0])
+        y_min, y_max = float(self._obs_start[1]), float(self._obs_end[1])
 
-        # 创建一个包含两个子图的画布
-        fig, axs = plt.subplots(
-            1, self.model.num_clusters, figsize=(6 * self.model.num_clusters, 6)
-        )
+        xs = np.linspace(x_min, x_max, 12)
+        ys = np.linspace(y_min, y_max, 12)
+        XX, YY = np.meshgrid(xs, ys)
+        grid_pts = np.stack([XX.ravel(), YY.ravel()], axis=1)  # (N, 2)
 
-        # --- 子图 2: 学习到的向量场 ---
-        x_range = np.linspace(start[0], end[0], n_steps)
-        y_range = np.linspace(start[1], end[1], n_steps)
-        X, Y = np.meshgrid(x_range, y_range)
-        grid_points = torch.tensor(
-            np.stack([X.flatten(), Y.flatten()], axis=-1),
-            dtype=torch.float32,
-            device=self.device,
-        )
+        K = self.model.num_clusters
+        fig, axes = plt.subplots(1, K, figsize=(4 * K, 4), squeeze=False)
 
-        for i in range(self.model.num_clusters):
-            net = self.model.ode_funcs[i]
-            dz_dt = net(0, grid_points)
-            u = dz_dt[:, 0].reshape(n_steps, n_steps).detach().cpu().numpy()
-            v = dz_dt[:, 1].reshape(n_steps, n_steps).detach().cpu().numpy()
+        self.model.eval()
+        with torch.no_grad():
+            for k in range(K):
+                func = self.model.ode_funcs[k]
+                # Remaining dimensions set to 0
+                z_grid = torch.zeros(grid_pts.shape[0], obs_dim, device=self.device)
+                z_grid[:, :2] = torch.tensor(grid_pts, dtype=torch.float32, device=self.device)
 
-            ax = axs[i]
-            ax.streamplot(
-                X,
-                Y,
-                u,
-                v,
-                color=("red", 0.8),
-                linewidth=0.7,
-                density=1.0,
-                broken_streamlines=True,
-                arrowstyle="->",
-            )
+                dz = func(torch.tensor(0.0, device=self.device), z_grid).cpu().numpy()
+                U = dz[:, 0].reshape(XX.shape)
+                V = dz[:, 1].reshape(YY.shape)
 
-            ax.set_xlabel("Z_1")
-            ax.set_ylabel("Z_2")
-            ax.set_title(f"Cluster {i + 1}")
-            ax.set_aspect("equal", adjustable="box")
-            ax.set_xlim(start[0], end[0])
-            ax.set_ylim(start[1], end[1])
-            ax.grid(True)
+                ax = axes[0][k]
+                ax.streamplot(xs, ys, U, V, density=1.2, linewidth=0.8)
+                ax.set_title(f"Cluster {k}")
+                ax.set_xlabel("x₀")
+                ax.set_ylabel("x₁")
 
         fig.tight_layout()
         return fig

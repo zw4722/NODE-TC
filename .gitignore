@@ -1,26 +1,48 @@
-# Python-generated files
+# Environments and caches
+.venv/
 __pycache__/
-*.py[oc]
+*.pyc
+.pytest_cache/
+logs/
+
+# Data (patient-level data are never committed) and all generated results
+data/
+results/
+
+# Model weights and binary outputs
+*.pt
+*.pth
+*.parquet
+*.npz
+*.png
+*.pdf
+*.svg
+*.duckdb
+*.sqlite
+*.sqlite3
+*.pkl
+*.joblib
+*.log
+
+# Local configuration and editors
+.env
+.env.*
+*.pem
+*.key
+.vscode/
+.idea/
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db
+
+# Build artifacts
 build/
 dist/
-wheels/
-*.egg-info
+*.egg-info/
 
-# Virtual environments
-.venv
-
-
-*.png
-*.jpg
-*.jpeg
-*.gif
-*.svg
-*.ico
-*.icns
-*.icns
-*.ico
-*.icns
-
-data/
-data
-results/
+_site/
+docs/_build/
+tutorial-output/
+skill-output/
+id_map.csv
+clusters.csv

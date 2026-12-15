@@ -1,12 +1,23 @@
 [project]
 name = "node-tc"
-version = "0.1.0"
-description = "Add your description here"
+version = "1.1.0"
+description = "NODE-TC: clustering irregular, asynchronous multivariate trajectories with cluster-specific neural ODEs"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
-    { name = "rongzhiwei", email = "18845728185@163.com" }
+    { name = "Zhiwei Rong" },
+    { name = "Zekun Wang" },
+]
+keywords = ["trajectory clustering", "neural ODE", "longitudinal data", "mixture model", "EM algorithm"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: Medical Science Apps.",
 ]
 requires-python = ">=3.12"
+# Dependencies of the package itself (src/node_tc)
 dependencies = [
     "matplotlib>=3.10.7",
     "numpy>=2.3.4",
@@ -14,15 +25,30 @@ dependencies = [
     "scikit-learn>=1.7.2",
     "scipy>=1.16.3",
     "torch>=2.9.1",
-    "torchdiffeq>=0.2.5",
+    "torchode>=1.0.1",
     "tqdm>=4.67.1",
 ]
+
+[project.urls]
+Documentation = "https://zw4722.github.io/NODE-TC/"
+Homepage = "https://github.com/zw4722/NODE-TC"
+Repository = "https://github.com/zw4722/NODE-TC"
+
+# Only needed to reproduce the paper (experiments/, figures/); installed by `uv sync` in a clone,
+# not by `pip install node-tc`.
+[dependency-groups]
+paper = [
+    "duckdb>=1.4.0,<2",
+    "hmmlearn>=0.3.3",
+    "lifelines>=0.30.3",
+    "pyarrow>=25.0.0",
+    "pymupdf>=1.26.0,<2",
+    "tslearn>=0.8.1",
+]
+
+[tool.uv]
+default-groups = ["paper"]
 
 [build-system]
 requires = ["uv_build>=0.8.22,<0.9.0"]
 build-backend = "uv_build"
-
-[dependency-groups]
-dev = [
-    "ipdb>=0.13.13",
-]

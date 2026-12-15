@@ -1,8 +1,11 @@
-from typing import Type
+from typing import Type, Literal
 
+import logging
 import torch
 import torch.nn as nn
-from torchdiffeq import odeint_adjoint, odeint
+import torchode as to
+
+logger = logging.getLogger(__name__)
 
 
 class MLP(nn.Module):
@@ -33,8 +36,6 @@ class MLP(nn.Module):
 
 
 class ODEFunc(nn.Module):
-    """学习ODE动态的神经网络 f(z, t; theta)"""
-
     def __init__(
         self,
         inpt_dim: int,
@@ -60,13 +61,16 @@ class ODEFunc(nn.Module):
     def forward(self, t: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
         if self.autonomous:
             return self.net(z)
-
         return self.net(torch.cat([z, t.unsqueeze(1)], dim=1))
 
 
-class InitStateEncoder(nn.Module):
-    """根据静态变量和首次观测推断初始状态 z0"""
+# ── Encoder variants ──────────────────────────────────────────────────────────────
 
+class MLPEncoder(nn.Module):
+    """
+    Multi-layer MLP map: x -> MLP -> z.
+    Learns a non-linear representation of the input.
+    """
     def __init__(
         self,
         obs_dim: int,
@@ -76,8 +80,10 @@ class InitStateEncoder(nn.Module):
         activation: Type[nn.Module] = nn.Tanh,
         bn: bool = False,
         dropout: float = 0.0,
+        l1_lambda: float = 0.0,  # ignored; kept for a common interface
+        **kwargs,
     ):
-        super(InitStateEncoder, self).__init__()
+        super().__init__()
         self.net = MLP(
             obs_dim + static_dim,
             latent_dim,
@@ -87,16 +93,73 @@ class InitStateEncoder(nn.Module):
             dropout=dropout,
         )
 
-    def forward(
-        self, first_obs: torch.Tensor, static_vars: torch.Tensor
-    ) -> torch.Tensor:
-        input_data = torch.cat([first_obs, static_vars], dim=1)
-        return self.net(input_data)
+    def forward(self, first_obs: torch.Tensor, static_vars: torch.Tensor) -> torch.Tensor:
+        return self.net(torch.cat([first_obs, static_vars], dim=1))
+
+    def get_l1_penalty(self) -> torch.Tensor:
+        return torch.tensor(0.0)
+
+
+class DenseLinearEncoder(nn.Module):
+    """
+    Single linear map without sparsity penalty: x -> Wx -> z.
+    Linear dimension reduction, a neural-network analogue of PCA.
+    """
+    def __init__(
+        self,
+        obs_dim: int,
+        static_dim: int,
+        latent_dim: int,
+        l1_lambda: float = 0.0,  # ignored; kept for a common interface
+        **kwargs,
+    ):
+        super().__init__()
+        self.linear = nn.Linear(obs_dim + static_dim, latent_dim, bias=True)
+
+    def forward(self, first_obs: torch.Tensor, static_vars: torch.Tensor) -> torch.Tensor:
+        x = torch.cat([first_obs, static_vars], dim=1)
+        return self.linear(x)
+
+    def get_l1_penalty(self) -> torch.Tensor:
+        return torch.tensor(0.0)
+
+
+class SparseLinearEncoder(nn.Module):
+    """
+    Single linear map with an L1 sparsity penalty: x -> Wx -> z.
+    Analogous to sparse PCA: with sparse weights each latent dimension
+    is a sparse linear combination of the input variables.
+    """
+    def __init__(
+        self,
+        obs_dim: int,
+        static_dim: int,
+        latent_dim: int,
+        l1_lambda: float = 1e-3,
+        **kwargs,
+    ):
+        super().__init__()
+        self.linear = nn.Linear(obs_dim + static_dim, latent_dim, bias=True)
+        self.l1_lambda = l1_lambda
+
+    def forward(self, first_obs: torch.Tensor, static_vars: torch.Tensor) -> torch.Tensor:
+        x = torch.cat([first_obs, static_vars], dim=1)
+        return self.linear(x)
+
+    def get_l1_penalty(self) -> torch.Tensor:
+        """L1 norm of the weight matrix, added to the M-step loss as a sparsity penalty."""
+        return self.l1_lambda * self.linear.weight.abs().sum()
+
+
+# encoder_type string -> class
+ENCODER_REGISTRY: dict[str, type] = {
+    "mlp": MLPEncoder,
+    "linear": DenseLinearEncoder,
+    "sparse_linear": SparseLinearEncoder,
+}
 
 
 class NODETC(nn.Module):
-    """动态混合神经ODE模型"""
-
     def __init__(
         self,
         obs_dim: int,
@@ -110,18 +173,28 @@ class NODETC(nn.Module):
         autonomous: bool = True,
         adjoint: bool = True,
         init_state_encoder: bool = False,
+        encoder_type: Literal["mlp", "linear", "sparse_linear"] = "mlp",
+        l1_lambda: float = 1e-3,
         method: str | None = None,
         options: dict | None = None,
     ):
         super(NODETC, self).__init__()
+
         self.num_clusters = num_clusters
         self.obs_dim = obs_dim
+        self.latent_dim = latent_dim
         self.adjoint = adjoint
         self.init_state_encoder = init_state_encoder
+        self.encoder_type = encoder_type
         self.method = method
-        self.options = options
+        self.options = options or {}
 
-        # 为每个簇创建一个独立的ODE函数
+        self.rtol = self.options.get("rtol", 1e-2)
+        self.atol = self.options.get("atol", 1e-4)
+
+        # reset every epoch, so the clamp warning is printed at most once per epoch
+        self._clamp_warned: set[int] = set()
+
         self.ode_funcs = nn.ModuleList(
             [
                 ODEFunc(
@@ -131,109 +204,120 @@ class NODETC(nn.Module):
             ]
         )
 
-        # 创建一个共享的编码器
         if self.init_state_encoder:
-            self.encoder = InitStateEncoder(
-                obs_dim, static_dim, latent_dim, hiddens, activation, bn, dropout
+            encoder_cls = ENCODER_REGISTRY[encoder_type]
+            self.encoder = encoder_cls(
+                obs_dim=obs_dim,
+                static_dim=static_dim,
+                latent_dim=latent_dim,
+                hiddens=hiddens,
+                activation=activation,
+                bn=bn,
+                dropout=dropout,
+                l1_lambda=l1_lambda,
             )
         else:
             self.init_state = nn.Parameter(torch.randn(latent_dim))
 
-        # 如果观测维度和潜在维度不同，需要一个解码器
-        if obs_dim != latent_dim:
-            self.decoder = nn.Linear(latent_dim, obs_dim)
-        else:
-            self.decoder = nn.Identity()
-
-        # 模型参数
-        # 簇权重 (logits形式，通过softmax保证和为1)
-        self.register_buffer(
-            "log_prior", torch.log_softmax(torch.zeros(num_clusters), dim=0)
+        self.decoder = (
+            nn.Linear(latent_dim, obs_dim)
+            if obs_dim != latent_dim
+            else nn.Identity()
         )
 
-        # 每个簇的协方差 (这里简化为对角阵，学习log(sigma^2))
-        self.register_buffer("log_vars", torch.randn(num_clusters, obs_dim))
+        self.register_buffer("log_prior", torch.log_softmax(torch.zeros(num_clusters), dim=0))
+
+        # log_vars: buffer, updated only by the closed-form M step, not by gradients
+        self.register_buffer("log_vars", torch.zeros(num_clusters, obs_dim))
+
+    def get_encoder_l1_penalty(self) -> torch.Tensor:
+        """L1 penalty of the encoder (non-zero only for sparse_linear)."""
+        if self.init_state_encoder and hasattr(self.encoder, "get_l1_penalty"):
+            return self.encoder.get_l1_penalty()
+        return torch.tensor(0.0, device=self.log_prior.device)
 
     def solve_ivp(self, k: int, z0: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+        if t.shape[-1] == 1:
+            return z0[:, None, :].clamp(-50, 50)
         func = self.ode_funcs[k]
-        if self.adjoint:
-            pred_z = odeint_adjoint(
-                func, z0, t, method=self.method, options=self.options
-            )  # (T, B, D)
-        else:
-            pred_z = odeint(
-                func, z0, t, method=self.method, options=self.options
-            )  # (T, B, D)
-        assert torch.is_tensor(pred_z), "ODE solver must return a tensor"
-        if z0.ndim == 2:
-            pred_z = pred_z.permute(1, 0, 2)  # (B, T, D)
+        term = to.ODETerm(func)
+
+        step_method = to.Tsit5(term=term)
+        controller = to.IntegralController(atol=self.atol, rtol=self.rtol, term=term)
+
+        solver = (
+            to.BacksolveAdjoint(step_method, controller)
+            if self.adjoint
+            else to.AutoDiffAdjoint(step_method, controller)
+        )
+
+        t_eval = t.unsqueeze(0).repeat(z0.shape[0], 1) if t.ndim == 1 else t
+
+        sol = solver.solve(to.InitialValueProblem(y0=z0, t_eval=t_eval))
+        pred_z = sol.ys
+
+        # guard against blow-up of the ODE solution; warn once per cluster and epoch
+        if (pred_z.abs() > 49).any() and k not in self._clamp_warned:
+            logger.warning(f"solve_ivp cluster {k}: output near clamp boundary, ODE may be diverging.")
+            self._clamp_warned.add(k)
+        pred_z = torch.clamp(pred_z, -50.0, 50.0)
+
         return pred_z
 
     def forward(self, patient_data: dict[str, torch.Tensor]) -> list[torch.Tensor]:
-        t = patient_data["t"]  # (T,)
-        obs = patient_data["x"]  # (B, T, D)
+        t = patient_data["t"]
+        obs = patient_data["x"]
 
         if self.init_state_encoder:
-            z0 = obs[:, 0]  # (B, D)
-            static = patient_data["z"]  # (B, D)
-            z0 = self.encoder(z0, static)
+            z0 = self.encoder(obs[:, 0], patient_data["z"])
         else:
             z0 = self.init_state.repeat(obs.shape[0], 1)
 
         preds = []
         for k in range(self.num_clusters):
-            # 1. 求解ODE得到潜在轨迹
-            pred_z = self.solve_ivp(k, z0, t)
-
-            # 2. 解码到观测空间
-            pred_i = self.decoder(pred_z)
-            preds.append(pred_i)
+            pred = self.decoder(self.solve_ivp(k, z0, t))
+            preds.append(pred)
 
         return preds
 
-    def get_residue(self, patient_data: dict[str, torch.Tensor]) -> torch.Tensor:
-        obs = patient_data["x"]  # (B, T, D)
-        mask = patient_data["mask"]  # (B, T)
-        preds = self.forward(patient_data)
-
-        residue = []
-        for pred_obs in preds:
-            # 3. 计算残差
-            residue_k = (obs - pred_obs) * mask[..., None]
-            residue.append(residue_k)
-
-        return torch.stack(residue, dim=1)  # (B, K, T, D)
-
-    def get_log_likelihoods(
-        self, patient_data: dict[str, torch.Tensor]
-    ) -> torch.Tensor:
-        """计算单个患者数据在每个簇下的对数似然"""
-        obs = patient_data["x"]  # (B, T, D)
-        mask = patient_data["mask"]  # (B, T)
-
+    def get_log_likelihoods(self, patient_data: dict[str, torch.Tensor]) -> torch.Tensor:
+        obs = patient_data["x"]
+        if "feature_mask" in patient_data:
+            mask = patient_data["feature_mask"]
+        else:
+            mask = patient_data["mask"][..., None]
         preds = self.forward(patient_data)
 
         log_likelihoods_k = []
         for k, pred_obs in enumerate(preds):
-            # 3. 计算高斯对数似然
-            # 使用torch.distributions简化计算
-            dist = torch.distributions.Normal(
-                loc=pred_obs,
-                scale=torch.exp(0.5 * self.log_vars[k]),  # type:ignore
-            )
-            # 假设各维度独立，对数似然是各维度和各时间点之和
-            log_p = dist.log_prob(obs).mul(mask[..., None]).sum(dim=(1, 2))
-            # log_p = log_p / (mask.sum(dim=1) * self.obs_dim)
+            scale = torch.exp(0.5 * self.log_vars[k])
+            dist = torch.distributions.Normal(loc=pred_obs, scale=scale)
+            log_p = dist.log_prob(obs)
+            log_p = log_p * mask
+            log_p = log_p.sum(dim=(1, 2))
             log_likelihoods_k.append(log_p)
 
-        return torch.stack(log_likelihoods_k, dim=1)  # (B, K)
+        return torch.stack(log_likelihoods_k, dim=1)
+
+    def get_residue(self, patient_data: dict[str, torch.Tensor]) -> torch.Tensor:
+        """
+        Raw prediction residuals of each cluster (the mask is not applied here).
+        The caller (update_pi_and_cov) applies the mask through combined_w.
+
+        Returns:
+            residue: (B, K, T, D)
+        """
+        obs = patient_data["x"]
+        preds = self.forward(patient_data)
+        pred_stack = torch.stack(preds, dim=1)
+        return obs.unsqueeze(1) - pred_stack
 
     def compute_loss(
-        self, responsibilities: torch.Tensor, log_likelihoods: torch.Tensor
+        self,
+        responsibilities: torch.Tensor,
+        log_likelihoods: torch.Tensor,
     ) -> torch.Tensor:
-        """计算M-step的损失函数 (Q函数)"""
-        # 加权的对数似然
-        weighted_log_likelihood = (responsibilities * log_likelihoods).sum(dim=1).mean()
-
-        # EM算法的目标是最大化Q函数，等价于最小化其负值
-        return -weighted_log_likelihood
+        """M-step loss (negative Q function) plus the encoder L1 penalty."""
+        loss = -(responsibilities * log_likelihoods).sum(dim=1).mean()
+        loss = loss + self.get_encoder_l1_penalty()
+        return loss
