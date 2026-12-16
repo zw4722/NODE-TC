@@ -43,8 +43,8 @@ surgery to the day of surgery, so that t = 0 holds one pre-operative value per v
 
 ## NODE-TC fits
 
-`run_clustering.py`: latent dimension 14, MLP encoder of the first observation, two hidden layers of 64 units,
-temperature 10 → 1, 50 epochs, batch size 64, learning rate 1e-3, L1 penalty 1e-3, seed 1; values are standardised
+`run_clustering.py`: latent dimension 14, a shared initial state without an encoder, two hidden layers of 64 units,
+temperature 10 → 1, 50 epochs, batch size 64, learning rate 1e-3, no L1 penalty, seed 1; values are standardised
 with the cohort mean and standard deviation. K = 2–6 are fitted; the curves cross at K* = 3.14 and K = 3 is reported:
 stable postoperative recovery (SPR, 2,069), gradual marker rise (GMR, 1,096) and early rebound with nutritional
 decline (ERN, 149), in order of rising crude mortality.

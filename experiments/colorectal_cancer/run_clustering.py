@@ -187,7 +187,7 @@ def main():
                      for k, v in batch.items()}
             loglik += torch.logsumexp(est.model_.get_log_likelihoods(batch) + est.model_.log_prior, dim=1).sum().item()
     # the K mixing proportions (a buffer updated by EM) add K - 1 free parameters
-    n_par = sum(p.numel() for p in est.model_.parameters()) + args.num_clusters - 1
+    n_par = sum(p.numel() for p in est.model_.parameters()) + est.model_.log_vars.numel() + args.num_clusters - 1
     sizes = np.bincount(est.responsibilities_.argmax(axis=1), minlength=args.num_clusters)
     pd.DataFrame([{"n_patients": len(samples), "num_clusters": args.num_clusters, "log_likelihood": loglik,
                    "n_parameters": n_par, "patient_level_bic": -2.0 * loglik + n_par * np.log(len(samples)),
